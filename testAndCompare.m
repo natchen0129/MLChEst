@@ -1,111 +1,100 @@
-%% ========== 上行测试与对比 ==========
-function testAndCompare(net, simParams, dmrsConfig, normStats)
+function evalSummary = testAndCompare(net, simParams, dmrsConfig, normStats)
+%% ========== 上行信道估计 NMSE 对比 (MIMO 版) ==========
+% 在不同 SNR 下比较 LS / MMSE / AI 三种信道估计的归一化 MSE。
+% 支持任意 (Ntx, Nrx, Nlayers) 配置。
+%
+% 参数：
+%   net        : 训练好的残差细化网络 (SeriesNetwork/DAGNetwork)
+%   simParams  : 仿真参数结构（与 main.m 中一致）
+%   dmrsConfig : DM-RS 配置
+%   normStats  : 标准化统计量（与训练一致）
+%
+% 返回：
+%   evalSummary: 汇总结构，同时保存到 UL_EvalSummary.mat
 
     % 测试 SNR 点
     testSNR = -10:5:30;
     numTrials = simParams.TestTrials;
-    
+
+    % LS 估计需要 carrier
+    carrier = nrCarrierConfig;
+    carrier.NSizeGrid = simParams.NRB;
+    carrier.SubcarrierSpacing = simParams.SCS;
+    carrier.NSlot = 0;
+    carrier.NFrame = 0;
+
     nmseAI = zeros(size(testSNR));
     nmseLS = zeros(size(testSNR));
     nmseMMSE = zeros(size(testSNR));
-    
+
+    % 保留一个末次样本用于可视化
+    lastTrue = []; lastLS = []; lastMMSE = []; lastAI = [];
+
     for i = 1:length(testSNR)
         snr = testSNR(i);
         errAI = 0; errLS = 0; errMMSE = 0;
-        
+
         for t = 1:numTrials
-            % 生成上行测试数据
+            % 生成上行测试数据 (MIMO)
             [rxGrid, noiseVar, ~, ~, dmrsIndices, dmrsSymbols, trueChannel] = ...
                 generateULSlot(simParams, dmrsConfig, snr);
-            
-            % LS 估计
-            lsEst = performLSEstimate(rxGrid, dmrsIndices, dmrsSymbols, simParams);
-            
-            % AI 估计
-            inputAI = zeros(size(rxGrid,1), size(rxGrid,2), 2);
-            inputAI(:,:,1) = real(lsEst);
-            inputAI(:,:,2) = imag(lsEst);
 
-            if nargin >= 4 && ~isempty(normStats)
-                inputAIN = applyNormalize2D(inputAI, normStats.XMean, normStats.XStd);
-                predAIN = predict(net, inputAIN);
-                predAI = applyDenormalize2D(predAIN, normStats.YMean, normStats.YStd);
-            else
-                predAI = predict(net, inputAI);
-            end
+            % 三种估计（均输出 [K x L x Nrx x Nl]）
+            lsEst   = performLSEstimate(rxGrid, dmrsIndices, dmrsSymbols, simParams, carrier);
+            mmseEst = performMMSEEstimate(lsEst, noiseVar);
+            aiEst   = runAIChannelRefiner(net, lsEst, normStats);
 
-            aiEst = complex(predAI(:,:,1), predAI(:,:,2));
-            
-            % MMSE 估计 (简化版)
-            mmseEst = performMMSEEstimate(lsEst, noiseVar, simParams);
-            
-            % 计算 NMSE
-            errAI = errAI + mean(abs(aiEst(:) - trueChannel(:)).^2) / mean(abs(trueChannel(:)).^2);
-            errLS = errLS + mean(abs(lsEst(:) - trueChannel(:)).^2) / mean(abs(trueChannel(:)).^2);
-            errMMSE = errMMSE + mean(abs(mmseEst(:) - trueChannel(:)).^2) / mean(abs(trueChannel(:)).^2);
+            % 全张量 NMSE (对所有 rx/layer/RE 累加)
+            trueEnergy = mean(abs(trueChannel(:)).^2);
+            errLS   = errLS   + mean(abs(lsEst(:)   - trueChannel(:)).^2) / trueEnergy;
+            errMMSE = errMMSE + mean(abs(mmseEst(:) - trueChannel(:)).^2) / trueEnergy;
+            errAI   = errAI   + mean(abs(aiEst(:)   - trueChannel(:)).^2) / trueEnergy;
         end
-        
-        nmseAI(i) = 10*log10(errAI/numTrials);
-        nmseLS(i) = 10*log10(errLS/numTrials);
-        nmseMMSE(i) = 10*log10(errMMSE/numTrials);
+
+        nmseAI(i)   = 10*log10(errAI   / numTrials);
+        nmseLS(i)   = 10*log10(errLS   / numTrials);
+        nmseMMSE(i) = 10*log10(errMMSE / numTrials);
+
+        lastTrue = trueChannel;
+        lastLS = lsEst; lastMMSE = mmseEst; lastAI = aiEst;
+
+        fprintf('NMSE  SNR=%3d dB | LS=%6.2f dB | MMSE=%6.2f dB | AI=%6.2f dB\n', ...
+            snr, nmseLS(i), nmseMMSE(i), nmseAI(i));
     end
 
-        % 汇总增益（越大越好）
-        gainVsLS = nmseLS - nmseAI;
-        gainVsMMSE = nmseMMSE - nmseAI;
-        fprintf('平均增益 (AI vs LS): %.2f dB\n', mean(gainVsLS));
-        fprintf('平均增益 (AI vs MMSE): %.2f dB\n', mean(gainVsMMSE));
+    % 汇总增益 (dB, 越大越好)
+    gainVsLS   = nmseLS   - nmseAI;
+    gainVsMMSE = nmseMMSE - nmseAI;
+    fprintf('平均 NMSE 增益 (AI vs LS  ): %.2f dB\n', mean(gainVsLS));
+    fprintf('平均 NMSE 增益 (AI vs MMSE): %.2f dB\n', mean(gainVsMMSE));
 
-        evalSummary.testSNR = testSNR;
-        evalSummary.nmseLS = nmseLS;
-        evalSummary.nmseMMSE = nmseMMSE;
-        evalSummary.nmseAI = nmseAI;
-        evalSummary.gainVsLS = gainVsLS;
-        evalSummary.gainVsMMSE = gainVsMMSE;
-        save('UL_EvalSummary.mat', 'evalSummary');
-    
-    % 绘图
+    evalSummary.testSNR    = testSNR;
+    evalSummary.nmseLS     = nmseLS;
+    evalSummary.nmseMMSE   = nmseMMSE;
+    evalSummary.nmseAI     = nmseAI;
+    evalSummary.gainVsLS   = gainVsLS;
+    evalSummary.gainVsMMSE = gainVsMMSE;
+    save('UL_EvalSummary.mat', 'evalSummary');
+
+    %% ===== 绘图 =====
     figure;
-    plot(testSNR, nmseLS, 'b-o', 'LineWidth', 2, 'DisplayName', 'LS');
-    hold on;
+    plot(testSNR, nmseLS,   'b-o', 'LineWidth', 2, 'DisplayName', 'LS');   hold on;
     plot(testSNR, nmseMMSE, 'g-s', 'LineWidth', 2, 'DisplayName', 'MMSE');
-    plot(testSNR, nmseAI, 'r-^', 'LineWidth', 2, 'DisplayName', 'AI (Proposed)');
+    plot(testSNR, nmseAI,   'r-^', 'LineWidth', 2, 'DisplayName', 'AI (Proposed)');
     grid on;
     xlabel('SNR (dB)');
     ylabel('NMSE (dB)');
-    title('NR L1 上行信道估计性能对比');
+    Nrx = size(lastTrue, 3); Nl = size(lastTrue, 4);
+    title(sprintf('NR L1 上行信道估计 NMSE (%dRx x %d layers)', Nrx, Nl));
     legend('Location', 'best');
     ylim([-25 5]);
-    
-    % 可视化一个例子
-    figure;
-    subplot(2,2,1); imagesc(abs(trueChannel)); title('真实信道'); colorbar;
-    subplot(2,2,2); imagesc(abs(lsEst)); title('LS 估计'); colorbar;
-    subplot(2,2,3); imagesc(abs(aiEst)); title('AI 估计'); colorbar;
-    subplot(2,2,4); imagesc(abs(aiEst - trueChannel)); title('AI 误差'); colorbar;
-end
 
-%% ========== 简化的 MMSE 估计 ==========
-function mmseEst = performMMSEEstimate(lsEst, noiseVar, ~)
-    % 简化的 MMSE，基于频域相关
-    % 实际 MMSE 需要知道信道统计特性
-    [U, S, V] = svd(lsEst, 'econ');
-    % 简单的维纳滤波
-    sigma = sqrt(noiseVar);
-    Sfilt = S .* (S.^2 ./ (S.^2 + sigma^2));
-    mmseEst = U * Sfilt * V';
-end
-
-function Xn = applyNormalize2D(X, meanC, stdC)
-    Xn = X;
-    for c = 1:size(X,3)
-        Xn(:,:,c) = (X(:,:,c) - meanC(1,1,c,1)) ./ stdC(1,1,c,1);
-    end
-end
-
-function X = applyDenormalize2D(Xn, meanC, stdC)
-    X = Xn;
-    for c = 1:size(Xn,3)
-        X(:,:,c) = Xn(:,:,c) .* stdC(1,1,c,1) + meanC(1,1,c,1);
+    % 可视化：选取 (rx=1, layer=1) 平面对比
+    if ~isempty(lastTrue)
+        figure;
+        subplot(2,2,1); imagesc(abs(lastTrue(:,:,1,1))); title('真实信道 (rx1,layer1)'); colorbar;
+        subplot(2,2,2); imagesc(abs(lastLS(:,:,1,1)));   title('LS 估计');   colorbar;
+        subplot(2,2,3); imagesc(abs(lastAI(:,:,1,1)));   title('AI 估计');   colorbar;
+        subplot(2,2,4); imagesc(abs(lastAI(:,:,1,1) - lastTrue(:,:,1,1))); title('AI 误差幅度'); colorbar;
     end
 end
