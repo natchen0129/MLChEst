@@ -43,25 +43,8 @@ function [rxGrid, noiseVar, txBits, dataIndices, dmrsIndices, dmrsSymbols, trueC
     [txWaveform, waveformInfo] = nrOFDMModulate(carrier, txGrid);
     % txWaveform: [Nsamp x NumLayers], nonCodebook 下等价于 [Nsamp x Ntx]
 
-    channel = nrTDLChannel;
-    channel.NumTransmitAntennas = numTx;
-    channel.NumReceiveAntennas = numRx;
-    channel.SampleRate = waveformInfo.SampleRate;
-
-    if isfield(simParams, 'RandomizeChannel') && simParams.RandomizeChannel
-        profiles = simParams.ChannelProfiles;
-        channel.DelayProfile = profiles{randi(numel(profiles))};
-
-        dsRange = simParams.DelaySpreadRange;
-        channel.DelaySpread = dsRange(1) + rand() * (dsRange(2) - dsRange(1));
-
-        dopRange = simParams.DopplerRange;
-        channel.MaximumDopplerShift = dopRange(1) + rand() * (dopRange(2) - dopRange(1));
-    else
-        channel.DelayProfile = 'TDL-C';
-        channel.DelaySpread = 300e-9;
-        channel.MaximumDopplerShift = 100;
-    end
+    % 构造信道对象（根据 profile 名称自动选择 TDL / CDL 模型）
+    channel = buildChannelModel(simParams, waveformInfo.SampleRate, numTx, numRx);
 
     [rxWaveform, pathGains, sampleTimes] = channel(txWaveform);
     % rxWaveform: [Nsamp x Nrx]
@@ -89,5 +72,51 @@ function v = getFieldOr(s, name, default)
         v = s.(name);
     else
         v = default;
+    end
+end
+
+function channel = buildChannelModel(simParams, sampleRate, numTx, numRx)
+    % 根据 profile 名称前缀自动构造 TDL 或 CDL 信道对象。
+    %   'TDL-A' ~ 'TDL-E'  -> nrTDLChannel
+    %   'CDL-A' ~ 'CDL-E'  -> nrCDLChannel
+    % RandomizeChannel = true 时从 simParams.ChannelProfiles 随机抽取 profile，
+    % 并在给定范围内随机化时延扩展与最大多普勒频移；否则使用固定默认值。
+
+    randomize = isfield(simParams, 'RandomizeChannel') && simParams.RandomizeChannel;
+
+    if randomize && isfield(simParams, 'ChannelProfiles') && ~isempty(simParams.ChannelProfiles)
+        profiles = simParams.ChannelProfiles;
+        profile = profiles{randi(numel(profiles))};
+    else
+        profile = getFieldOr(simParams, 'DefaultChannelProfile', 'TDL-C');
+    end
+
+    if strncmpi(profile, 'CDL', 3)
+        % CDL 模型：用单极化线阵映射到期望的收发天线数
+        channel = nrCDLChannel;
+        channel.DelayProfile = profile;
+        channel.TransmitAntennaArray.Size = [numTx 1 1 1 1];
+        channel.TransmitAntennaArray.Polarization = 'Co-Polar';
+        channel.ReceiveAntennaArray.Size = [numRx 1 1 1 1];
+        channel.ReceiveAntennaArray.Polarization = 'Co-Polar';
+    else
+        % TDL 模型（默认）
+        channel = nrTDLChannel;
+        channel.DelayProfile = profile;
+        channel.NumTransmitAntennas = numTx;
+        channel.NumReceiveAntennas = numRx;
+    end
+
+    channel.SampleRate = sampleRate;
+
+    if randomize
+        dsRange = getFieldOr(simParams, 'DelaySpreadRange', [100e-9 500e-9]);
+        channel.DelaySpread = dsRange(1) + rand() * (dsRange(2) - dsRange(1));
+
+        dopRange = getFieldOr(simParams, 'DopplerRange', [5 300]);
+        channel.MaximumDopplerShift = dopRange(1) + rand() * (dopRange(2) - dopRange(1));
+    else
+        channel.DelaySpread = getFieldOr(simParams, 'DefaultDelaySpread', 300e-9);
+        channel.MaximumDopplerShift = getFieldOr(simParams, 'DefaultDoppler', 100);
     end
 end

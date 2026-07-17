@@ -17,7 +17,11 @@ simParams.NumSamples = 400;         % 训练样本数
 simParams.MaxEpochs = 12;           % 训练轮数
 simParams.TestTrials = 20;          % 每个 SNR 的测试次数
 simParams.RandomizeChannel = true;  % 随机信道场景增强泛化
-simParams.ChannelProfiles = {'TDL-A','TDL-C','TDL-E'};
+% 训练用信道模型池：支持 TDL-A~E 与 CDL-A~E，按名称前缀自动切换模型。
+% 每个样本随机抽取一个 profile，可自由增删（例如只留 TDL 或加入 CDL）。
+simParams.ChannelProfiles = {'TDL-A','TDL-B','TDL-C','TDL-D','TDL-E', ...
+                             'CDL-A','CDL-B','CDL-C','CDL-D','CDL-E'};
+simParams.DefaultChannelProfile = 'TDL-C';  % RandomizeChannel=false 时使用
 simParams.DelaySpreadRange = [100e-9 500e-9];
 simParams.DopplerRange = [5 300];
 simParams.EnableLSSmoothing = true;

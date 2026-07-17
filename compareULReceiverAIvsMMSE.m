@@ -18,8 +18,11 @@ simParams.SNRdB = -10:5:20;
 simParams.NumTrials = 60;
 
 % Keep channel setup consistent with training defaults
+% profile 名称前缀自动选择 TDL / CDL 模型（详见 generateULSlot.m）
 simParams.RandomizeChannel = true;
-simParams.ChannelProfiles = {'TDL-A','TDL-C','TDL-E'};
+simParams.ChannelProfiles = {'TDL-A','TDL-B','TDL-C','TDL-D','TDL-E', ...
+                             'CDL-A','CDL-B','CDL-C','CDL-D','CDL-E'};
+simParams.DefaultChannelProfile = 'TDL-C';
 simParams.DelaySpreadRange = [100e-9 500e-9];
 simParams.DopplerRange = [5 300];
 simParams.EnableLSSmoothing = true;
